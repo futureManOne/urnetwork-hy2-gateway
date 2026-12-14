@@ -44,6 +44,7 @@ HY2_DIRECT_PORT = os.environ.get("HY2_DIRECT_PORT", "36443")
 HY2_DIRECT_HOP = os.environ.get("HY2_DIRECT_HOP", "36000-36999")
 SUB_TOKEN = os.environ.get("SUB_TOKEN", "")
 DOMAIN_ROOT = os.environ.get("DOMAIN_ROOT", "")
+VPS_DIRECT_IP = os.environ.get("VPS_DIRECT_IP", "")
 LOCAL_PROXY_PORT = int(os.environ.get("LOCAL_PROXY_PORT", "0") or 0)
 WS_DIRECT_UUID = os.environ.get("WS_DIRECT_UUID", "")
 WS_DIRECT_PATH = os.environ.get("WS_DIRECT_PATH", "")
@@ -355,6 +356,7 @@ def build_clash_yaml() -> str:
     domain_filters = ""
     if DOMAIN_ROOT:
         domain_filters = f'\n    - "{DOMAIN_ROOT}"\n    - "*.{DOMAIN_ROOT}"'
+    vps_ip_rule = f"  - IP-CIDR,{VPS_DIRECT_IP}/32,DIRECT,no-resolve\n" if VPS_DIRECT_IP else ""
 
     proxies_blocks = []
     fast_group = []
@@ -479,7 +481,7 @@ proxy-groups:
 {chr(10).join(main_group)}
 {extra_groups}
 rules:
-  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+{vps_ip_rule}  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
   - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
   - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
   - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
