@@ -12,10 +12,13 @@ import http.cookies
 import json
 import os
 import secrets
+import select
 import shutil
+import socket
 import ssl
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -41,6 +44,16 @@ HY2_DIRECT_PORT = os.environ.get("HY2_DIRECT_PORT", "36443")
 HY2_DIRECT_HOP = os.environ.get("HY2_DIRECT_HOP", "36000-36999")
 SUB_TOKEN = os.environ.get("SUB_TOKEN", "")
 DOMAIN_ROOT = os.environ.get("DOMAIN_ROOT", "")
+LOCAL_PROXY_PORT = int(os.environ.get("LOCAL_PROXY_PORT", "0") or 0)
+WS_DIRECT_UUID = os.environ.get("WS_DIRECT_UUID", "")
+WS_DIRECT_PATH = os.environ.get("WS_DIRECT_PATH", "")
+WS_UR_UUID = os.environ.get("WS_UR_UUID", "")
+WS_UR_PATH = os.environ.get("WS_UR_PATH", "")
+REALITY_UUID = os.environ.get("REALITY_UUID", "")
+REALITY_PORT = os.environ.get("REALITY_PORT", "2053")
+REALITY_SNI = os.environ.get("REALITY_SNI", "aws.amazon.com")
+REALITY_PUBKEY = os.environ.get("REALITY_PUBKEY", "")
+REALITY_SHORTID = os.environ.get("REALITY_SHORTID", "")
 
 SESSION_SECRET = secrets.token_hex(32)
 SESSIONS: dict[str, float] = {}
@@ -336,15 +349,19 @@ def mask_url(url: str) -> str:
 
 def build_clash_yaml() -> str:
     host = PUBLIC_HOST or "YOUR_VPS_IP"
+    cf_host = DOMAIN_ROOT or host
     ur_pw = read_hy2_password()
     ur_port = HY2_LISTEN.lstrip(":")
     domain_filters = ""
     if DOMAIN_ROOT:
         domain_filters = f'\n    - "{DOMAIN_ROOT}"\n    - "*.{DOMAIN_ROOT}"'
-    direct_block = ""
-    direct_group_item = ""
+
+    proxies_blocks = []
+    fast_group = []
+    main_group = []
+
     if HY2_DIRECT_PASS:
-        direct_block = f"""  - name: "⚡ Hysteria2 端口跳跃（VPS原生高速）"
+        proxies_blocks.append(f"""  - name: "⚡ Hysteria2 端口跳跃（主力·最稳最快）"
     type: hysteria2
     server: {host}
     port: {HY2_DIRECT_PORT}
@@ -352,9 +369,81 @@ def build_clash_yaml() -> str:
     hop-interval: 30
     password: "{HY2_DIRECT_PASS}"
     sni: www.bing.com
-    skip-cert-verify: true
-"""
-        direct_group_item = '      - "⚡ Hysteria2 端口跳跃（VPS原生高速）"\n'
+    skip-cert-verify: true""")
+        fast_group.append('      - "⚡ Hysteria2 端口跳跃（主力·最稳最快）"')
+
+    proxies_blocks.append(f"""  - name: "🌍 URnetwork 动态住宅IP（Hysteria2前置→后台自由换国）"
+    type: hysteria2
+    server: {host}
+    port: {ur_port}
+    ports: "{HY2_PORT_HOP}"
+    hop-interval: 30
+    password: "{ur_pw}"
+    sni: www.bing.com
+    skip-cert-verify: true""")
+
+    if WS_DIRECT_UUID and WS_DIRECT_PATH:
+        proxies_blocks.append(f"""  - name: "☁️ Cloudflare 小黄云（备用·抗干扰）"
+    type: vless
+    server: {cf_host}
+    port: 443
+    uuid: "{WS_DIRECT_UUID}"
+    tls: true
+    servername: {cf_host}
+    network: ws
+    ws-opts:
+      path: "{WS_DIRECT_PATH}"
+      headers:
+        Host: {cf_host}
+    client-fingerprint: chrome""")
+        fast_group.append('      - "☁️ Cloudflare 小黄云（备用·抗干扰）"')
+
+    if WS_UR_UUID and WS_UR_PATH:
+        proxies_blocks.append(f"""  - name: "🌍 URnetwork 住宅IP·小黄云直通（备用·抗干扰）"
+    type: vless
+    server: {cf_host}
+    port: 443
+    uuid: "{WS_UR_UUID}"
+    tls: true
+    servername: {cf_host}
+    network: ws
+    ws-opts:
+      path: "{WS_UR_PATH}"
+      headers:
+        Host: {cf_host}
+    client-fingerprint: chrome""")
+
+    if REALITY_UUID and REALITY_PUBKEY and REALITY_SHORTID:
+        proxies_blocks.append(f"""  - name: "🔒 REALITY 直连（备用）"
+    type: vless
+    server: {host}
+    port: {REALITY_PORT}
+    uuid: "{REALITY_UUID}"
+    tls: true
+    udp: true
+    flow: xtls-rprx-vision
+    servername: {REALITY_SNI}
+    network: tcp
+    reality-opts:
+      public-key: "{REALITY_PUBKEY}"
+      short-id: "{REALITY_SHORTID}"
+    client-fingerprint: chrome""")
+        fast_group.append('      - "🔒 REALITY 直连（备用）"')
+
+    extra_groups = ""
+    if fast_group:
+        main_group.append('      - "🚀 日常高速出口（VPS原生）"')
+        extra_groups = (
+            '\n  - name: "🚀 日常高速出口（VPS原生）"\n'
+            '    type: select\n'
+            '    proxies:\n'
+            + "\n".join(fast_group)
+            + "\n"
+        )
+    main_group.append('      - "🌍 URnetwork 动态住宅IP（Hysteria2前置→后台自由换国）"')
+    if WS_UR_UUID and WS_UR_PATH:
+        main_group.append('      - "🌍 URnetwork 住宅IP·小黄云直通（备用·抗干扰）"')
+    main_group.append("      - DIRECT")
 
     return f"""mixed-port: 7890
 allow-lan: false
@@ -381,32 +470,27 @@ dns:
     - "+.msftncsi.com"{domain_filters}
 
 proxies:
-{direct_block}  - name: "🌍 URnetwork 动态住宅IP（后台自由换国）"
-    type: hysteria2
-    server: {host}
-    port: {ur_port}
-    ports: "{HY2_PORT_HOP}"
-    hop-interval: 30
-    password: "{ur_pw}"
-    sni: www.bing.com
-    skip-cert-verify: true
+{chr(10).join(proxies_blocks)}
 
 proxy-groups:
-  - name: "🎯 选出口模式"
+  - name: "🎯 选出口模式（平时只点这里）"
     type: select
     proxies:
-      - "🌍 URnetwork 动态住宅IP（后台自由换国）"
-{direct_group_item}      - DIRECT
-
+{chr(10).join(main_group)}
+{extra_groups}
 rules:
   - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
   - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
   - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
   - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
+  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve
+  - DOMAIN-SUFFIX,local,DIRECT
+  - DOMAIN-SUFFIX,lan,DIRECT
   - DOMAIN-SUFFIX,cn,DIRECT
   - GEOIP,PRIVATE,DIRECT,no-resolve
   - GEOIP,CN,DIRECT
-  - MATCH,🎯 选出口模式
+  - MATCH,🎯 选出口模式（平时只点这里）
 """
 
 
@@ -889,7 +973,93 @@ class Handler(BaseHTTPRequestHandler):
         return self._send_json({"ok": False, "error": "not found"}, status=404)
 
 
+def _relay_bidirectional(a: socket.socket, b: socket.socket):
+    try:
+        while True:
+            r, _, _ = select.select([a, b], [], [], 120)
+            if not r:
+                break
+            for s in r:
+                data = s.recv(16384)
+                if not data:
+                    return
+                (b if s is a else a).sendall(data)
+    except Exception:
+        pass
+    finally:
+        for s in (a, b):
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+def _handle_local_proxy_client(client: socket.socket):
+    upstream = None
+    try:
+        client.settimeout(20)
+        buf = b""
+        while b"\r\n\r\n" not in buf and len(buf) < 16384:
+            chunk = client.recv(4096)
+            if not chunk:
+                return
+            buf += chunk
+        head, rest = buf.split(b"\r\n\r\n", 1)
+        first_line = head.split(b"\r\n", 1)[0].decode("latin1", errors="ignore")
+        parts = first_line.split()
+        if len(parts) < 2:
+            return
+        method, target = parts[0].upper(), parts[1]
+
+        proxy_url = load_state().get("active_proxy_url") or ""
+        if proxy_url.startswith("https://"):
+            p = urllib.parse.urlparse(proxy_url)
+            raw = socket.create_connection((p.hostname, p.port or 443), timeout=15)
+            ctx = ssl.create_default_context()
+            upstream = ctx.wrap_socket(raw, server_hostname=p.hostname)
+            upstream.sendall(buf)
+            _relay_bidirectional(client, upstream)
+        elif method == "CONNECT":
+            host, _, port_s = target.rpartition(":")
+            upstream = socket.create_connection((host.strip("[]"), int(port_s or 443)), timeout=15)
+            client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            if rest:
+                upstream.sendall(rest)
+            _relay_bidirectional(client, upstream)
+        else:
+            p = urllib.parse.urlparse(target)
+            upstream = socket.create_connection((p.hostname, p.port or 80), timeout=15)
+            upstream.sendall(buf)
+            _relay_bidirectional(client, upstream)
+    except Exception:
+        try:
+            client.close()
+        except Exception:
+            pass
+        if upstream:
+            try:
+                upstream.close()
+            except Exception:
+                pass
+
+
+def start_local_http_bridge(port: int):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", port))
+    srv.listen(128)
+    print(f"urnetwork local HTTP bridge listening on 127.0.0.1:{port}", flush=True)
+    while True:
+        try:
+            c, _ = srv.accept()
+            threading.Thread(target=_handle_local_proxy_client, args=(c,), daemon=True).start()
+        except Exception:
+            time.sleep(0.1)
+
+
 def main():
+    if LOCAL_PROXY_PORT > 0:
+        threading.Thread(target=start_local_http_bridge, args=(LOCAL_PROXY_PORT,), daemon=True).start()
     server = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
     print(f"urnetwork-hy2-gateway listening on http://{LISTEN_HOST}:{LISTEN_PORT}", flush=True)
     server.serve_forever()
