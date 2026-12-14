@@ -1,211 +1,78 @@
-# URnetwork 动态住宅 IP + 双路 Hysteria2 全栈一键部署指南（AI Agent 执行版）
-
-> 本文档专为 AI 编程/运维 Agent（如 GPT-6.3 等）设计，包含**已实测验证的架构、URnetwork 官方 Operator API 精确字段、避坑指南、完整源码与端到端验收标准**。
-> 请先替换下方 3 项信息，然后整篇发给 AI Agent 自动执行即可。
-
 ```text
 ==================================================
-【⚠️ 发送前请先替换下面 3 项信息】
+【⚠️ 发送前请先替换下面 4 项信息】
 ==================================================
-目标 VPS IP：<替换为你的 VPS 公网 IP>
-VPS SSH 账号与密码：root；<替换为你的 root 密码>
-Cloudflare 根域名：<替换为你的域名，例如 example.com>
-Cloudflare API Token 或已登录的 cf CLI：<若本地已配置 cf CLI 可留空，否则填具备 Zone DNS Edit 权限的 API Token>
-（可选）URnetwork 登录凭证：<可留空，部署完成后在 HTTPS 网页后台自行导入更安全>
+我的 VPS IP：【替换为你的 VPS 公网 IP】
+我的 SSH 账号密码：root；【替换为你的 root 密码】
+我的 Cloudflare 域名：【替换为你的根域名，例如 example.com】
+我的 Cloudflare Zone ID：【选填：替换成你的 Zone ID，留空则用 cf zones list 自动获取】
 ==================================================
+
+请帮我在上述 VPS 上全套部署：**BBR 调优 + 3x-ui + 1Panel（原生 OpenResty 可视化反向代理）+ Cloudflare 小黄云双路 + 双 Hysteria2（UDP 端口跳跃）+ URnetwork 免费动态住宅 IP 换国控制台（开源项目 https://github.com/futureManOne/urnetwork-hy2-gateway）**，并生成一份面向小白用户的极简 **Clash Verge（Mihomo 内核）在线 HTTPS 订阅链接**。
+
+请严格按以下 6 步一次性执行到位，不要做多余操作或中途反复切换架构；所有面板端口/路径/账号密码/UUID/密钥/订阅 Token 均自动随机生成，禁止残留明文临时脚本：
+
+### 1. 系统底座调优与避坑（OS / SSH / Swap / BBR / UFW）
+- **操作系统与脚本传参避坑**：优先推荐全新 **Ubuntu 24.04 LTS**；Windows 下统一使用 Python `paramiko` 通过 `stdin` 管道把脚本喂给远程 `bash -s`，防止密码含 `%`、`(`、`)`、`$` 等特殊字符被 Shell 拆参；调用本地 `cf` CLI 必须用 Python `subprocess.run([cf, ...])` 防 PowerShell 吞引号（注意新版 `cf` CLI 指定 Zone 参数为 `-z <ZONE_ID>`，不是 `--zone-id`）；校验域名真实解析时查询 Cloudflare DoH（`https://cloudflare-dns.com/dns-query`），避免本机代理 Fake-IP（`198.18.x.x`）干扰。
+- **内存与内核调优**：若未开启 Swap 且物理内存 ≤ 1 GB，创建 ≥ 1 GB `/swapfile`（写入 `/etc/fstab`）防 1 GB 内存 OOM；写入 `/etc/sysctl.d/99-bbr-tuning.conf` 并 `sysctl --system` 生效：
+  - `net.core.default_qdisc = fq`、`net.ipv4.tcp_congestion_control = bbr`
+  - `net.core.rmem_max = 16777216`、`net.core.wmem_max = 16777216`（16 MB，供 Hysteria2 / QUIC 使用）
+  - `net.ipv4.tcp_fastopen = 3`
+  - **`net.ipv4.tcp_mtu_probing = 0`**（严禁设为 `1`，否则跨境丢包下 TCP `mss` 会塌缩至 `48` 字节，导致握手全部卡死在 `FIN-WAIT-1`）
+- **防火墙安全**：开启 UFW 前必须先 `ufw allow 22/tcp`、`80/tcp`、`443/tcp`，严禁锁死 SSH，也禁止将 1Panel/3x-ui/URnetwork 内部端口暴露给公网。
+
+### 2. 部署 3x-ui 与基础双入站
+- 非交互安装 `MHSanaei/3x-ui`（配置随机高端口 `<XUI_PORT>`、随机路径 `<XUI_BASE>`、随机强账密），安装后立即删除 `/etc/x-ui/install-result.env`。
+- 添加 2 个基础入站（后续步骤 4 会再追加第 3 个 URnetwork 专用 WS 入站）：
+  - **直连备用（`VPS-REALITY-Vision`）**：`0.0.0.0:2053`，VLESS + TCP + REALITY + `xtls-rprx-vision`，SNI 选用精简 TLS 1.3 + `h2` 域名 `aws.amazon.com`（注意新版 `xray x25519` 输出字段名为 `PrivateKey` / `Password`，其中 `Password` 即客户端 `public-key`），UFW 放行 `2053/tcp`。
+  - **小黄云直出（`VPS-CF-CDN-WS`）**：`127.0.0.1:10001`，VLESS + WebSocket（随机路径 `/ws-<8hex>`，`security: none`）。
+
+### 3. 部署 1Panel + 应用商店原生 OpenResty + Cloudflare 小黄云反代（重点避坑）
+- 先通过系统官方源安装 `docker.io` 并启动 `docker`（兼容 Ubuntu 新版本无第三方 Docker 源的问题），再非交互安装 `1Panel` 到随机高端口 `<PANEL_PORT>`、随机安全入口 `<PANEL_ENTRANCE>` 与随机强账密（务必记录安装脚本实际生效的最终密码）。
+- **1Panel 原生 OpenResty 安装三大避坑（严禁踩坑！）**：
+  1. **严禁在 1 GB 内存 VPS 上安装带 `build:` 源码编译指令的 OpenResty 版本**（如 `1.31.9.1-2-1-noble`），否则容器构建极易触发 OOM 杀掉 `sshd`！必须选用**预编译镜像版本**（如 `1panel/openresty:1.21.4.3-3-3-focal`，`network_mode: host`，监听 `80/tcp` 与 `443/tcp`），并确保在 1Panel「网站」菜单中可原生识别。
+  2. 若 1Panel 应用商店同步 `apps.1panel.pro` 遇到 `429 Too Many Requests`，直接从官方 `https://github.com/1Panel-dev/appstore` 拉取 `apps/openresty` 预编译版本并注册为 `key='openresty'` 后安装。
+  3. 通过 1Panel API 创建反向代理网站时，**网站类型字段 `type` 必须是 `"proxy"`（严禁填 `"reverse"`）**，确认 `openresty -t` 校验通过后再重载。
+- 通过本地 `cf` CLI 配置 Cloudflare：
+  - 创建/更新 DNS 记录：`direct.<DOMAIN>`（**灰云 `proxied: false`**），以及 `<DOMAIN>`、`panel.<DOMAIN>`、`xui.<DOMAIN>`、`ur.<DOMAIN>`（**全部小黄云 `proxied: true`**）；
+  - 将 Zone 的 `websockets` 设为 `on`；若签发 15 年通配符 Origin CA 证书上传至 1Panel 网站 SSL 则将 SSL 设为 `strict`，若使用 10 年期通配符自签证书（覆盖 `<DOMAIN>` 与 `*.<DOMAIN>`）则将 SSL 设为 `full`。
+- 在 **1Panel「网站」菜单中原生创建 4 个 HTTPS 站点**（全部绑定通配符证书，确保在 1Panel 网页的「网站」列表中清晰可见、可点鼠标管理）：
+  1. `panel.<DOMAIN>`（反向代理 `proxy`）→ `http://127.0.0.1:<PANEL_PORT>`（带 `Host $host`、`X-Forwarded-Proto https`、`client_max_body_size 100m` 与 WebSocket 升级头）；
+  2. `xui.<DOMAIN>`（反向代理 `proxy`）→ `http://127.0.0.1:<XUI_PORT>`（带 WebSocket 升级头）；
+  3. `ur.<DOMAIN>`（反向代理 `proxy`）→ `http://127.0.0.1:28787`；
+  4. `<DOMAIN>`（静态站点 `static`）→ `/` 返回 200，追加 location `/ws-<8hex>` 反代 `http://127.0.0.1:10001`（带 WebSocket 升级头与 `proxy_read_timeout 3600s`）。
+
+### 4. 部署开源 URnetwork 动态住宅 IP 控制面板 + 3x-ui 联动出站
+- **URnetwork 协议与 API 避坑**：
+  - 严禁使用尚未上线的 `ur.io/docs/sign-in-with-urnetwork`；统一使用已上线的官方 Operator API（`https://api.bringyour.com`）+ 免费档 HTTPS 托管代理（30 GiB/天，活跃代理上限 1 个）。
+  - 直接从开源仓库拉取已实测修复全部 Bug（含 `auth_token` 大小写防重复拼接、免费档先删旧再新建、`ipinfo.io` 归属地探测、内置 `127.0.0.1:7929` 本地动态转发桥、`VPS_DIRECT_IP` 防回环直连规则）的单文件零依赖源码：
+    `curl -fsSL https://raw.githubusercontent.com/futureManOne/urnetwork-hy2-gateway/main/app.py -o /opt/urnetwork-hy2-gateway/app.py`
+- 写入 `/etc/urnetwork-gateway/gateway.env`（`chmod 600`）：
+  - `LISTEN_HOST=127.0.0.1`、`LISTEN_PORT=28787`（绝不对外暴露 28787）、`LOCAL_PROXY_PORT=7929`；
+  - 填入随机 18 位 `PANEL_PASSWORD`、随机 24 位 `SUB_TOKEN`、`PUBLIC_HOST=direct.<DOMAIN>`、`DOMAIN_ROOT=<DOMAIN>`、`VPS_DIRECT_IP=<VPS_IP>`，以及双路 Hysteria2 与 3x-ui 3 个节点的参数，注册并启动 `urnetwork-gateway.service`。
+- 持久化更新 3x-ui 的 `xrayTemplateConfig` 与入站：
+  - 新增 `http` 出站 `urnetwork-out`（`127.0.0.1:7929`）；
+  - 新增入站 **`URnetwork-CF-CDN-WS`**（`127.0.0.1:10002`，随机路径 `/ws-ur-<8hex>`，标签 `vless-ws-ur`），添加路由规则将 `inboundTag: ["vless-ws-ur"]` 转发到 `urnetwork-out`；
+  - 在 1Panel 的 `<DOMAIN>` 站点追加 `/ws-ur-<8hex>` 反代至 `http://127.0.0.1:10002`（带 WebSocket 升级头）。由此在 `https://ur.<DOMAIN>` 点一次换国，**Hysteria2 与小黄云直通两条线会同步热切换国家！**
+
+### 5. 部署双 Hysteria2 实例（服务端原生零转发层 + 持久化 UDP 端口跳跃）
+- **核心架构避坑**：拒绝客户端 `dialer-proxy` 嵌套，采用服务端双实例原生部署：
+  1. **`hysteria-server.service`**（`/etc/hysteria/config.yaml`，监听 `:36443/udp`，日常高速 VPS 直出）：必加 `outbounds: [{ name: direct, type: direct, direct: { mode: 4 } }]`，消除无 IPv6 路由报错。
+  2. **`hysteria-urnetwork.service`**（`/etc/hysteria/config-urnetwork.yaml`，监听 `:38443/udp`，独立随机强密码，URnetwork 动态住宅 IP 专用）：**必设 `disableUDP: true`**（HTTPS 代理仅承载 TCP），初始使用 `direct-fallback` 兜底；用户在网页导入 URnetwork 凭证并选国后，由 `app.py` 自动热改写为原生 `type: http` + `url: "https://<token>.<host>:<port>"` 并重载（数据面零中间转发损耗）。
+- 两套均使用自签 EC `www.bing.com` 证书（`/etc/hysteria/bing.crt` 与 `bing.key`）+ `masquerade`（`https://www.bing.com/`）；UFW 放行 `36000:36999/udp` 与 `38000:38999/udp`。
+- 创建幂等脚本与 `hy2-porthop.service`（`After=network-online.target ufw.service docker.service`，用 `iptables -t nat -C || -A`，绝不清空 UFW/Docker 链），将默认外网网卡的 `36000:36999/udp` `REDIRECT` 到 `36443`、`38000:38999/udp` `REDIRECT` 到 `38443` 实现开机持久化。
+
+### 6. 生成极简 2 分组 Clash Verge 在线订阅并 6 项硬性实测交付
+- 订阅地址由 `urnetwork-gateway` 在 `https://ur.<DOMAIN>/sub/<SUB_TOKEN>.yaml` 直接提供（高熵 24 位随机 Token，无目录列表）。
+- **极简扁平 2 分组（5 节点）**：
+  1. `🎯 选出口模式（平时只点这里）`（`select`）：`🚀 日常高速出口（VPS原生）`、`🌍 URnetwork 动态住宅IP（Hysteria2前置→后台自由换国）`、`🌍 URnetwork 住宅IP·小黄云直通（备用·抗干扰）`、`DIRECT`。
+  2. `🚀 日常高速出口（VPS原生）`（`select`）：`⚡ Hysteria2 端口跳跃（主力·最稳最快）`、`☁️ Cloudflare 小黄云（备用·抗干扰）`、`🔒 REALITY 直连（备用）`。
+- DNS 使用 `fake-ip` + 国内 DoH（`doh.pub`、`dns.alidns.com`）+ `fake-ip-filter`（必含 `<DOMAIN>`、`*.<DOMAIN>`、`*.lan`、`*.local`、`+.msftconnecttest.com`、`+.msftncsi.com`）；**`rules` 顶部必加 `IP-CIDR,<VPS_IP>/32,DIRECT,no-resolve`**（防止本机开 Clash TUN 后 SSH 连 VPS 发生回环），其余保留私网 CIDR / `.cn` / `GEOIP,PRIVATE` / `GEOIP,CN` 直连，末尾 `MATCH,🎯 选出口模式（平时只点这里）`；YAML 中 `short-id` 与 `ports` 必加双引号并用 `yaml.safe_load` 校验。
+- **交付前必须全部实测通过后才汇总输出**：
+  1. **全部核心服务存活**：`1panel`、`x-ui`、`urnetwork-gateway`、`hysteria-server`、`hysteria-urnetwork`、`hy2-porthop` 及 1Panel 原生 OpenResty 容器全部 `active / Running`；
+  2. **1Panel 网站可视化验收**：确认 1Panel「网站」列表中存在全部 4 个启用了 HTTPS 的站点（`panel.`、`xui.`、`ur.`、`<DOMAIN>`）；若部署中临时开启了 1Panel Open API，验收前务必关闭；
+  3. **三大后台 HTTPS 实测**：从外部请求 `https://panel.<DOMAIN>/<PANEL_ENTRANCE>`、`https://xui.<DOMAIN>/<XUI_BASE>/`、`https://ur.<DOMAIN>/` 全部返回 `HTTP 200`（且 `panel.` 必须返回登录页而非 404 或 `Access Temporarily Unavailable`）；
+  4. **Cloudflare 小黄云双路 WS 实测**：穿透 `<DOMAIN>:443` 验证 `/ws-<8hex>` 与 `/ws-ur-<8hex>` 均返回 `HTTP/1.1 101 Switching Protocols`；
+  5. **双路 Hysteria2 与端口跳跃实测**：在 VPS 上用 `hysteria client` 实测 `:36443` 与 `:38443` 均返回 `HTTP 204`，且 `iptables -t nat -L PREROUTING -n -v` 确认两条 UDP `REDIRECT` 规则生效；
+  6. **订阅拉取与清理收尾**：模拟 `User-Agent: clash-verge/v2.2.3` 拉取 `https://ur.<DOMAIN>/sub/<SUB_TOKEN>.yaml` 返回 `HTTP 200` 且 `yaml.safe_load` 校验通过（含全部 5 节点）；清理 `/tmp`、`/root` 临时脚本并核对 `free -m` 与 `df -h /` 后，汇总输出三大后台 HTTPS 地址与账密、Clash Verge 订阅地址、5 节点参数表及全部实测结果。
 ```
-
----
-
-## 一、部署目标与最终架构
-
-在一台干净的 Ubuntu/Debian VPS（≥ 512 MB / 1 GB 内存即可）上，以**最低内存占用（常驻仅 ~25 MB）与零流量转发损耗**的方式，部署双路 Hysteria2（UDP 端口跳跃）+ **URnetwork 免费动态住宅出口（30 GiB/天）** + **Caddy 自动 HTTPS 换国控制台** + **Clash Verge（Mihomo）在线 HTTPS 订阅**。
-
-```text
-数据面（零额外 Docker/SOCKS5 转发层，延迟最优）：
-Clash Verge (Mihomo)
-  ├── ⚡ VPS 原生高速  ──► Hysteria2 (:36443 / UDP 跳跃 36000-36999) ──► VPS 原生直连
-  └── 🌍 URnetwork 出口 ──► Hysteria2 (:38443 / UDP 跳跃 38000-38999) ──► URnetwork 免费 HTTPS 托管代理
-
-控制面（纯 Python 3 标准库单文件，零第三方依赖，常驻 ~15 MB）：
-https://ur.<DOMAIN> (Caddy 自动 Let's Encrypt HTTPS)
-  └── 127.0.0.1:28787 (urnetwork-gateway.service)
-        ├── 网页后台一键导入 URnetwork 凭证、搜索全球在线节点、一键换国/换 IP
-        ├── 调 api.bringyour.com 删旧建新 → 原子重写 /etc/hysteria/config-urnetwork.yaml → 热重启 Hysteria2
-        └── GET /sub/<RANDOM_SUB_TOKEN>.yaml → 自动下发 Clash Verge 订阅配置
-```
-
----
-
-## 二、执行铁律与已验证避坑清单（AI 必须严格遵守）
-
-1. **安全与脚本传参避坑**：
-   - 所有管理员密码、Hysteria2 密码、`SUB_TOKEN` 必须使用 `secrets` 随机生成（≥ 18 位字母数字），禁止硬编码弱密码。
-   - 若从 Windows 宿主机连接 VPS，统一使用 Python `paramiko` 通过 `stdin` 管道喂给远程 `bash -s`，严禁在 PowerShell 命令行中直接拼接含 `%`、`(`、`)`、`$` 的密码或长脚本。
-   - 禁止在 VPS `/tmp` 或 `/root` 残留含明文密码的临时脚本；所有凭据文件权限必须 `chmod 600`。
-2. **URnetwork API 核心避坑（血泪实测结论）**：
-   - **不要使用 `ur.io/docs/sign-in-with-urnetwork`**（官方标明开发中未上线，`auth.bringyour.com` 无法解析）。必须使用已上线的 **Operator API**（`https://api.bringyour.com`）+ **Hosted HTTPS Proxies**。
-   - **免费档限制**：每天 30 GiB，**活跃代理上限 = 1 个**（每分钟新建上限 5 次）。切换国家/地区时**必须先调 `GET /network/proxies` 获取已有 `client_id` 并调 `POST /network/remove-client` 删除旧代理，再调 `POST /network/auth-client` 新建代理**，否则会报 `client_limit_exceeded`。
-   - **Token 大小写重复拼接 Bug（必防）**：`POST /network/auth-client` 返回的 `proxy_config_result.auth_token` 为**大写**，而 `https_proxy_url` 中的主机名前缀为**小写**。判断是否已包含 token 前缀时**必须转为小写比对（`hn.startswith(tok.lower() + ".")`）**，绝不能区分大小写，否则会把 token 拼两遍导致无法解析。
-   - **出口 IP 归属地探测**：优先通过代理请求 `https://ipinfo.io/json`（可直接拿到 `ip`/`country`/`region`/`city`/`org`），仅在失败时回退到 `https://api.bringyour.com/my-ip-info`。
-3. **网络内核调优铁律**：
-   - `/etc/sysctl.d/99-bbr-tuning.conf` 必须写入 `net.ipv4.tcp_mtu_probing = 0`（严禁设为 `1`，防止跨境丢包下 MSS 塌缩导致握手卡死），同时开启 BBR 与 16 MB QUIC 缓冲。
-4. **防火墙最小暴露原则**：
-   - `urnetwork-gateway` 仅监听 `127.0.0.1:28787`，**禁止放行 `28787/tcp` 到公网**，仅允许通过 Caddy 反代的 `80/tcp` + `443/tcp`（HTTPS）访问。
-
----
-
-## 三、分步执行指令（共 5 步）
-
-### 步骤 1：绑定 Cloudflare DNS（灰云直连）
-
-将以下 2 条 A 记录指向 `<VPS_IP>`，**均关闭小黄云（`proxied: false`）**：
-- `direct.<DOMAIN>` → `<VPS_IP>`（专供 Hysteria2 UDP 端口跳跃）
-- `ur.<DOMAIN>` → `<VPS_IP>`（供 Caddy 自动申请 Let's Encrypt HTTPS 证书并反代控制面板与 Clash 订阅）
-
-**验收**：使用 Cloudflare DoH（`https://cloudflare-dns.com/dns-query?name=<HOST>&type=A`，请求头 `Accept: application/dns-json`）校验两个域名均返回 `<VPS_IP>`（不要用本机 DNS 校验，避免被本地代理 Fake-IP 干扰）。
-
----
-
-### 步骤 2：VPS 系统底座调优与双路 Hysteria2 部署
-
-通过 SSH 在 VPS 上执行以下操作（提前随机生成 `HY2_DIRECT_PASS` 与 `HY2_UR_PASS` 两个 24 位强密码）：
-
-1. **Swap 检查**：若系统无 Swap 且物理内存 ≤ 1 GB，创建 1 GB `/swapfile` 并写入 `/etc/fstab`。
-2. **BBR + QUIC 内核调优**：写入 `/etc/sysctl.d/99-bbr-tuning.conf` 并 `sysctl --system`：
-   ```ini
-   net.core.default_qdisc = fq
-   net.ipv4.tcp_congestion_control = bbr
-   net.core.rmem_max = 16777216
-   net.core.wmem_max = 16777216
-   net.ipv4.tcp_fastopen = 3
-   net.ipv4.tcp_mtu_probing = 0
-   ```
-3. **安装 Hysteria2**：`curl -fsSL https://get.hy2.sh/ | bash`
-4. **生成伪装自签证书**（EC prime256v1，CN & SAN 均为 `www.bing.com`，有效期 3650 天）：
-   - 证书路径：`/etc/hysteria/bing.crt`（`644`）
-   - 私钥路径：`/etc/hysteria/bing.key`（`600`）
-5. **写入双路 Hysteria2 配置**：
-   - `/etc/hysteria/config.yaml`：监听 `:36443`，密码 `HY2_DIRECT_PASS`，伪装 `https://www.bing.com/`，`outbounds` 为 `direct`（`mode: 4`）。
-   - `/etc/hysteria/config-urnetwork.yaml`：监听 `:38443`，密码 `HY2_UR_PASS`，伪装 `https://www.bing.com/`，**`disableUDP: true`**（HTTPS 代理仅支持 TCP），初始 `outbounds` 为 `direct-fallback`（导入 URnetwork 代理后由控制面自动改写为 `type: http`, `url: "https://<token>.<host>:<port>"`, `insecure: false`）。
-6. **配置 systemd 单元**：创建 `hysteria-server.service` 与 `hysteria-urnetwork.service` 并 `systemctl enable --now`。
-7. **配置 UDP 端口跳跃与开机持久化**：
-   - 自动检测默认网卡：`NIC=$(ip route show default | awk '{print $5; exit}')`
-   - 添加 `iptables -t nat -A PREROUTING` 规则：
-     - `udp dpts 36000:36999` → `REDIRECT --to-ports 36443`
-     - `udp dpts 38000:38999` → `REDIRECT --to-ports 38443`
-   - 创建 `hy2-porthop.service`（`Type=oneshot`, `RemainAfterExit=yes`）并 `systemctl enable`，确保重启后规则不丢失。
-8. **配置 UFW 防火墙**：放行 `22/tcp`、`80/tcp`、`443/tcp`、`36000:36999/udp`、`38000:38999/udp`，确保未暴露 `28787/tcp`。
-
----
-
-### 步骤 3：部署零依赖开源换国控制面板（`urnetwork-hy2-gateway`）
-
-> 完整参考源码已开源在：`https://github.com/futureManOne/urnetwork-hy2-gateway`（可直接 `curl -fsSL https://raw.githubusercontent.com/futureManOne/urnetwork-hy2-gateway/main/app.py -o /opt/urnetwork-hy2-gateway/app.py` 拉取，无需手写）。
-
-1. 在 VPS 上拉取或创建 `/opt/urnetwork-hy2-gateway/app.py`（纯 Python 3.10+ 标准库，无需 `pip install` 任何包），实现以下完整功能：
-   - **面板鉴权**：读取 `PANEL_PASSWORD`，通过 `POST /api/panel-login` 签发 `HttpOnly; SameSite=Lax` Session Cookie；`GET /health` 返回 `{"ok": true, "hy2_status": "..."}`；`GET /sub/<SUB_TOKEN>.yaml` 返回 Clash Verge YAML。
-   - **凭据持久化**：保存至 `/etc/urnetwork-gateway/state.json`（`chmod 600`），支持三种导入方式：
-     - 账号密码：`POST https://api.bringyour.com/auth/login-with-password`（Body: `{"user_auth": "...", "password": "..."}`，从 `resp["by_jwt"]` 或 `resp["network"]["by_jwt"]` 提取 JWT）；
-     - JWT / API Key 直接保存，或一次性登录码兑换：`POST https://api.bringyour.com/auth/code-login`（Body: `{"auth_code": "..."}`）；
-     - 手动粘贴 `https://<token>.<host>:<port>` 立即写入 Hysteria2 并重载。
-   - **全球节点搜索**：`POST https://api.bringyour.com/network/find-provider-locations`（Body: `{"query": "<英文国家或城市>"}`，无需鉴权即可调用，按国家优先、在线节点数降序排列）。
-   - **一键换国 / 换 IP 流程**（`POST /api/switch`）：
-     1. `GET /network/proxies`（Header: `Authorization: Bearer <token>`）遍历删除所有旧 `client_id`（`POST /network/remove-client`, Body: `{"client_id": "<uuid>"}`）；
-     2. `POST /network/auth-client` 创建新代理：
-        ```json
-        {
-          "description": "hy2-gateway-<timestamp>",
-          "proxy_config": {
-            "initial_device_state": {
-              "location": {
-                "connect_location_id": { "best_available": true }
-              }
-            }
-          }
-        }
-        ```
-        （若指定地区，则 `connect_location_id` 设为 `{"location_id": "<location_id>"}`。）
-     3. 解析 `proxy_config_result` 组装 `https_proxy_url`（**务必小写比对防重复拼 token**）：
-        ```python
-        def build_https_proxy_url(pcr: dict) -> str:
-            url = (pcr.get("https_proxy_url") or "").strip()
-            auth_token = (pcr.get("auth_token") or "").strip()
-            host = (pcr.get("proxy_host") or "").strip()
-            port = pcr.get("https_proxy_port") or 443
-            if url:
-                parsed = urllib.parse.urlparse(url)
-                hn = (parsed.hostname or "").lower()
-                tok_l = auth_token.lower()
-                if tok_l and hn and not hn.startswith(tok_l + "."):
-                    return f"https://{tok_l}.{hn}:{parsed.port or port}"
-                return url
-            if auth_token and host:
-                return f"https://{auth_token.lower()}.{host}:{port}"
-            return ""
-        ```
-     4. 原子覆盖 `/etc/hysteria/config-urnetwork.yaml`（保留原有密码与 TLS 配置，仅替换 `outbounds` 为 `type: http`, `url: "<proxy_url>"`, `insecure: false`），执行 `systemctl restart hysteria-urnetwork`；
-     5. 通过 `curl -sS --max-time 15 -x <proxy_url> https://ipinfo.io/json` 探测并返回新出口 IP、国家、城市与 ISP。
-   - **Clash Verge YAML 生成**（`GET /sub/<SUB_TOKEN>.yaml`）：
-     - `dns.enhanced-mode: fake-ip`，国内 DoH（`doh.pub`、`dns.alidns.com`），`fake-ip-filter` **必含 `<DOMAIN>` 与 `*.<DOMAIN>`**；
-     - `proxies` 包含 `🌍 URnetwork 动态住宅IP（后台自由换国）`（`direct.<DOMAIN>:38443`, `ports: "38000-38999"`）和 `⚡ Hysteria2 端口跳跃（VPS原生高速）`（`direct.<DOMAIN>:36443`, `ports: "36000-36999"`），`ports` 字段必须加双引号；
-     - `rules` 保留私网 CIDR / `.cn` / `GEOIP,PRIVATE` / `GEOIP,CN` 直连，末尾 `MATCH,🎯 选出口模式`。
-
-2. 写入 `/etc/urnetwork-gateway/gateway.env`（`chmod 600`）：
-   ```env
-   LISTEN_HOST=127.0.0.1
-   LISTEN_PORT=28787
-   PANEL_PASSWORD=<随机18位密码>
-   STATE_FILE=/etc/urnetwork-gateway/state.json
-   HY2_CONFIG_PATH=/etc/hysteria/config-urnetwork.yaml
-   HY2_SERVICE=hysteria-urnetwork
-   HY2_LISTEN=:38443
-   HY2_PORT_HOP=38000-38999
-   HY2_CERT=/etc/hysteria/bing.crt
-   HY2_KEY=/etc/hysteria/bing.key
-   HY2_PASSWORD=<HY2_UR_PASS>
-   PUBLIC_HOST=direct.<DOMAIN>
-   DOMAIN_ROOT=<DOMAIN>
-   SUB_TOKEN=<随机24位Token>
-   HY2_DIRECT_PASS=<HY2_DIRECT_PASS>
-   HY2_DIRECT_PORT=36443
-   HY2_DIRECT_HOP=36000-36999
-   ```
-3. 创建并启动 `/etc/systemd/system/urnetwork-gateway.service`（使用 `EnvironmentFile=/etc/urnetwork-gateway/gateway.env`）。
-
----
-
-### 步骤 4：配置 Caddy 自动 HTTPS 反代
-
-1. 安装 Caddy：`apt-get update -qq && apt-get install -y -qq caddy`
-2. 写入 `/etc/caddy/Caddyfile`：
-   ```caddyfile
-   ur.<DOMAIN> {
-       reverse_proxy 127.0.0.1:28787
-   }
-   ```
-3. 启动并重载：`systemctl enable --now caddy && systemctl reload caddy`
-
----
-
-### 步骤 5：端到端验收标准（全部通过后才允许交付）
-
-AI Agent 必须在交付前实测以下 5 项并附上真实结果：
-
-1. **服务状态**：`systemctl is-active caddy urnetwork-gateway hysteria-server hysteria-urnetwork` 全部返回 `active`。
-2. **HTTPS 证书与面板**：从外部请求 `https://ur.<DOMAIN>/health` 与 `https://ur.<DOMAIN>/` 返回 `HTTP 200`（无 TLS 证书错误），且使用生成的 `PANEL_PASSWORD` 调用 `POST /api/panel-login` 返回 `{"ok": true}`。
-3. **URnetwork 节点检索**：登录后调用 `POST /api/locations`（`{"query": "Japan"}`）返回 `ok: true` 且 `locations` 非空。
-4. **Clash 订阅校验**：请求 `https://ur.<DOMAIN>/sub/<SUB_TOKEN>.yaml` 返回 `HTTP 200`，用 `yaml.safe_load` 校验语法无误，且确认包含 `direct.<DOMAIN>` 与 `fake-ip-filter`。
-5. **双路 Hysteria2 实测**：在 VPS 上分别用 `/usr/local/bin/hysteria client` 连接 `:36443` 与 `:38443`，通过本地 SOCKS5 访问 `http://cp.cloudflare.com/generate_204` 均返回 `HTTP 204`；核对 `iptables -t nat -L PREROUTING -n -v` 存在两条 UDP `REDIRECT` 规则，且 `free -m` 确认内存充裕。
-
----
-
-## 四、交付输出模板
-
-全部实测通过后，向用户输出以下汇总信息（禁止泄露临时脚本或中间调试信息）：
-
-1. **URnetwork 换国控制台地址**：`https://ur.<DOMAIN>` + 管理员密码
-2. **Clash Verge 在线 HTTPS 订阅链接**：`https://ur.<DOMAIN>/sub/<SUB_TOKEN>.yaml`
-3. **双路 Hysteria2 节点参数表**（域名、端口、跳跃范围、密码、SNI）
-4. **5 项端到端实测结果摘要与 VPS 内存余量**
-5. **3 步上手提示**：登录控制台 → 导入 URnetwork 账号/Token/免费代理 URL → 点选国家切换并在 Clash Verge 中选择 `🌍 URnetwork 动态住宅IP`。
