@@ -1,0 +1,14 @@
+# Local secrets & runtime state
+.env
+*.env
+!*.env.example
+state.json
+clash-verge-test.yaml
+*.local.yaml
+
+# Python / OS artifacts
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store
+Thumbs.db
