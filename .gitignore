@@ -3,6 +3,8 @@
 *.env
 !*.env.example
 state.json
+.urx-data/
+.switch-*
 clash-verge-test.yaml
 *.local.yaml
 

@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>URnetwork · 3x-ui 出口管理</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/ui.js" defer></script>
+</head>
+<body>
+<header><div class="wrap bar">
+  <div class="brand"><span class="mark" aria-hidden="true">⇄</span>URnetwork <span>/</span> 3x-ui</div>
+  <button class="link" id="logout" hidden>退出登录</button>
+</div></header>
+<main class="wrap">
+  <form id="login" hidden>
+    <span class="eyebrow">出口管理</span>
+    <h1>登录控制台</h1>
+    <label for="password">本机管理密码</label>
+    <input type="password" id="password" required autocomplete="current-password">
+    <p class="note">使用安装时设置的控制台密码。无需提供 URnetwork 账号密码。</p>
+    <button class="primary">登录</button>
+  </form>
+  <div role="status" id="notice" aria-live="polite">正在连接控制台…</div>
+  <div id="dashboard" hidden>
+    <section class="summary">
+      <div><small>当前出口设置</small><h1 id="active"></h1><div id="delay"></div></div>
+      <div class="route"><small>3x-ui 路由</small><code id="inbound"></code><code id="outbound"></code></div>
+    </section>
+    <div id="recovery" hidden>
+      <p id="reason"></p>
+      <button id="retry">重试同步</button>
+    </div>
+    <details id="setup">
+      <summary><span id="connection">连接 URnetwork</span><span class="link">管理凭证</span></summary>
+      <form id="connect" autocomplete="off">
+        <label for="key" id="credential-label">URnetwork API Key</label>
+        <div class="inline">
+          <input id="key" type="password" placeholder="urn_…" required autocomplete="off" spellcheck="false" maxlength="2048">
+          <button class="primary" id="save">验证并保存</button>
+        </div>
+        <p class="note" id="key-help">已有长期密钥时直接粘贴，保存前会验证 3x-ui 入站和代理权限。</p>
+        <p class="note" id="code-help" hidden>在 <a href="https://ur.io/app/account/settings" rel="noreferrer" target="_blank">官方账号设置 ↗</a> 生成登录码，5 分钟内使用。提交后会在你的账号中创建长期密钥并存入本机，名称为 3x-ui URnetwork switcher。</p>
+        <button type="button" class="link" id="mode">没有 API Key？使用一次性登录码</button>
+      </form>
+    </details>
+    <section class="picker" id="picker" hidden>
+      <div class="bar"><h2>选择出口国家</h2><button class="link" id="refresh">刷新列表</button></div>
+      <input id="search" type="search" placeholder="搜索国家，例如 日本、Japan、JP" aria-label="搜索国家" autocomplete="off">
+      <div id="countries" role="group" aria-label="可用国家"></div>
+      <div class="actions">
+        <div><strong id="selected">请选择国家</strong><p class="note" id="hint"></p></div>
+        <button id="apply" class="primary" disabled>切换并同步</button>
+      </div>
+    </section>
+    <p class="note foot">显示的是设置的国家，实际 IP 由社区网络分配。<a href="https://ur.io/app/proxies" target="_blank" rel="noreferrer">查看官方代理列表 ↗</a></p>
+  </div>
+</main>
+</body></html>

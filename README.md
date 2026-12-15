@@ -1,62 +1,47 @@
-# urnetwork-hy2-gateway
+# URnetwork × 3x-ui 换国控制台
 
-将 **URnetwork**（免费档 30 GiB/天，去中心化社区住宅出口）以**零额外转发容器**的方式接入 **Hysteria2** 服务端的超轻量开源控制面板。
+在网页里选择国家，控制台会创建 URnetwork HTTPS 代理，测试连通性，然后通过 3x-ui API 更新指定入站的出口。客户端继续使用原来的节点和订阅。
 
-> 纯 Python 3 标准库单文件实现（零第三方依赖），常驻内存仅 ~15 MB，专为 512 MB / 1 GB 内存 VPS 优化。
+| 使用场景 | 入口 |
+| --- | --- |
+| 已经使用 3x-ui，希望给指定入站切换国家 | [新版控制台](xui/) · [安装与迁移](xui/README.md) |
+| 使用独立 Hysteria2、双路联动或五节点 Clash 订阅 | [旧版网关](LEGACY.md) · [旧版安装脚本](install.sh) · [六步部署文档](DEPLOY_FOR_GPT.md) |
 
-## 架构特点
+**现有用户请先看[迁移说明](xui/README.md#从旧版网关迁移)。** 根目录的 `app.py` 和 `install.sh` 仍然运行旧版。新版单独安装，使用不同的端口、服务和配置目录。
 
-```text
-数据面（零中间转发损耗，延迟最优）：
-Clash Verge (Mihomo) ──► Hysteria2 (:38443 / UDP端口跳跃) ──► URnetwork 免费 HTTPS 托管代理 ──► 目标网站
+## 新版如何使用
 
-控制面（纯 Python 3 标准库，常驻 ~15 MB）：
-https://ur.yourdomain.com (Caddy 自动 HTTPS)
-  └── 127.0.0.1:28787 (urnetwork-gateway.service)
-        ├── 调 api.bringyour.com 删旧建新（适配免费档 1 活跃代理限制）
-        ├── 原子更新 /etc/hysteria/config-urnetwork.yaml 并热重载 Hysteria2
-        └── GET /sub/<SUB_TOKEN>.yaml 自动下发 Clash Verge 订阅配置
-```
+1. **连接 3x-ui**。安装时输入面板完整地址、管理 API Token 和目标入站标签。
+2. **连接 URnetwork**。在控制台粘贴 `urn_` 开头的 API Key。只有登录码时，可以选择用它在账号内创建并保存一个专用长期密钥。无需提交 URnetwork 账号密码。
+3. **选择国家**。支持中文、英文和两位国家代码。点击「切换并同步」，页面显示最近一次成功同步的国家和连通测试延迟。
 
-## 核心特性
+![新版控制台的桌面布局和国家搜索](xui/docs/console.png)
 
-- **零第三方依赖**：仅依赖 Python 3.10+ 标准库，单文件 `app.py` 即可运行。
-- **支持 3 种凭据导入方式**：
-  1. URnetwork 邮箱/手机号 + 密码登录（`POST /auth/login-with-password`）
-  2. 直接粘贴 `by_jwt` / `urn_` API Key，或兑换一次性登录码（`POST /auth/code-login`）
-  3. 零登录兜底：直接粘贴 `https://ur.io/app/proxies` 生成的免费 HTTPS 代理 URL
-- **适配免费档 1 个活跃代理限制**：切换国家/城市时自动先删除旧代理再创建新代理，并自动热重载 Hysteria2、通过 `ipinfo.io` 实测新出口 IP 与 ISP。
-- **内置 Clash Verge（Mihomo）在线订阅**：支持带随机 `SUB_TOKEN` 的安全订阅路径，自动配置 `fake-ip-filter` 防环路。
-- **安全加固**：管理面板强制密码登录 + `HttpOnly` Session Cookie，推荐仅监听 `127.0.0.1` 并由 Caddy / OpenResty 提供 HTTPS 反代。
+*界面示例使用测试代理和模拟延迟。页面显示所选地区，实际 IP 及运营商由 URnetwork 分配。*
 
-## 快速部署
+## 快速安装
 
-### 方式一：AI Agent 全自动一键部署
-直接打开本项目中的 [`DEPLOY_FOR_GPT.md`](./DEPLOY_FOR_GPT.md)，填入你的 VPS IP、root 密码和域名，发给任意具备终端能力的 AI Agent 即可完成全套部署与验收。
-
-### 方式二：手动安装（Linux VPS）
+适用于已运行 3x-ui 的 Linux 主机，需要 systemd 和 Python 3.10 以上版本。控制台只依赖 Python 标准库。开发测试使用 3x-ui v3.12.0 与 Xray v26.11.9。
 
 ```bash
 git clone https://github.com/futureManOne/urnetwork-hy2-gateway.git
 cd urnetwork-hy2-gateway
-chmod +x install.sh
-sudo ./install.sh
+sudo bash xui/install.sh
 ```
 
-然后编辑 `/etc/urnetwork-gateway/gateway.env`，设置强密码 `PANEL_PASSWORD`、你的 Hysteria2 参数与 `SUB_TOKEN`，重启服务即可：
+记下安装时显示的控制台密码。在自己的电脑上建立 SSH 隧道，把下面的用户名和地址换成服务器的实际值。
 
 ```bash
-sudo systemctl restart urnetwork-gateway
+ssh -N -L 28788:127.0.0.1:28788 user@server
 ```
 
-配合 Caddy 自动 HTTPS 反代示例（`/etc/caddy/Caddyfile`）：
+用浏览器访问 [本机控制台](http://127.0.0.1:28788/)。也可以通过 [OpenResty 的 HTTPS 反向代理](xui/README.md#使用-https) 访问。
 
-```caddyfile
-ur.yourdomain.com {
-    reverse_proxy 127.0.0.1:28787
-}
-```
+## 切换会改变什么
 
-## 开源协议
+- **3x-ui 管节点和订阅**。新版仅调用面板 API 更新 Xray 出站和必要的入站路由。用户流量由 Xray 直接发给 URnetwork。控制台没有代理转发端口，也不会修改独立 Hysteria2 的配置。
+- **只管理自己的代理**。免费档只有一个活跃名额，切换时会先释放本工具之前创建的代理，可能短暂断线。如果名额被其他代理占用，控制台会停止并提示处理。
+- **失败可重试**。新代理创建成功后若连通测试或配置写入失败，可点击「重试同步」复用该代理。检测到其他人修改了 Xray 模板时，会停止写入。
+- **连接范围**。托管 HTTPS 代理承载 TCP。普通代理的 IP 可能变化，部分出口可能属于数据中心。详见 [URnetwork 托管代理说明](https://ur.io/docs/hosted-proxies)。
 
-[MIT License](./LICENSE)
+[完整安装与排错](xui/README.md) · [URnetwork Operator API](https://ur.io/docs/api) · [3x-ui 出站和路由](https://docs.sanaei.dev/docs/operations/outbounds-routing/) · [MIT 许可证](LICENSE)

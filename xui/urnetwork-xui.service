@@ -1,0 +1,29 @@
+[Unit]
+Description=URnetwork country selector for 3x-ui
+After=network-online.target x-ui.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=urnetwork-xui
+StateDirectoryMode=0700
+UMask=0077
+WorkingDirectory=/opt/urnetwork-xui
+EnvironmentFile=/etc/urnetwork-xui/xui.env
+ExecStart=/usr/bin/python3 -B -m xui.app
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
